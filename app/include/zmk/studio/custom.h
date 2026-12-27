@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include <zephyr/types.h>
+#include <stdint.h>
 #include <proto/zmk/custom.pb.h>
 #include <zmk/event_manager.h>
 #include <zmk/studio/rpc.h>
@@ -92,43 +94,61 @@ bool zmk_rpc_custom_subsystem_encode_response_payload(pb_ostream_t *stream,
                                                       const pb_msgdesc_t *custom_response_msgdesc,
                                                       void const *custom_response);
 
+/* A generation belongs to the storage, so allocating the same bytes for a
+ * different subsystem invalidates any callbacks left from an earlier call. */
+struct zmk_rpc_custom_storage {
+    void *data;
+    uintptr_t *generation;
+};
+
+struct zmk_rpc_custom_storage zmk_rpc_custom_shared_storage(void);
+
+#if CONFIG_ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_SHARED_RESPONSE_SIZE > 0
+#define ZMK_RPC_CUSTOM_CAN_SHARE(type)                                                             \
+    (sizeof(type) <= CONFIG_ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_SHARED_RESPONSE_SIZE &&                \
+     __alignof__(type) <= __alignof__(z_max_align_t))
+#else
+#define ZMK_RPC_CUSTOM_CAN_SHARE(type) false
+#endif
+
 /**
- * Registers a custom RPC subsystem response buffer.
- * @param _subsystem_identifier Unique identifier string for the custom subsystem.
- * @param response_type The protobuf message type of the custom response.
- * @note The response buffer is static and shared.
- *       The encode function checks that the buffer is used only by one encoding at a time.
+ * Declare storage for a synchronous custom call response. The Studio RPC
+ * thread finishes all sizing/encoding passes before dispatching another call.
+ * The size and alignment check is constant. Shared types never reference
+ * the private buffer, so the compiler can omit it.
+ * Do not use these buffers for notifications or asynchronous work.
  */
-#define ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(_subsystem_identifier, response_type)             \
-    /** bufer */                                                                                   \
-    static response_type zmk_rpc_custom_subsystem_response_buffer_##_subsystem_identifier;         \
-    /** sequence (pseudo) pointer for buffer usage tracking */                                     \
-    static void *zmk_rpc_custom_subsystem_response_buffer_seq_##_subsystem_identifier;             \
-                                                                                                   \
-    static inline bool zmk_rpc_custom_subsystem_encode_response_##_subsystem_identifier(           \
+#define ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(_id, response_type)                               \
+    static response_type zmk_rpc_custom_subsystem_response_buffer_##_id;                           \
+    static inline struct zmk_rpc_custom_storage zmk_rpc_custom_storage_##_id(void) {               \
+        if (ZMK_RPC_CUSTOM_CAN_SHARE(response_type)) {                                             \
+            return zmk_rpc_custom_shared_storage();                                                \
+        }                                                                                          \
+        static uintptr_t generation;                                                               \
+        return (struct zmk_rpc_custom_storage){&zmk_rpc_custom_subsystem_response_buffer_##_id,    \
+                                               &generation};                                       \
+    }                                                                                              \
+    static inline bool zmk_rpc_custom_subsystem_encode_response_##_id(                             \
         pb_ostream_t *stream, const pb_field_t *payload_field, void *const *arg) {                 \
-        const void *seq = (void *)*arg;                                                            \
-        if (seq != zmk_rpc_custom_subsystem_response_buffer_seq_##_subsystem_identifier) {         \
-            LOG_DBG("response buffer is in use by other request: expected=%d current=%d",          \
-                    (int)seq,                                                                      \
-                    (int)zmk_rpc_custom_subsystem_response_buffer_seq_##_subsystem_identifier);    \
-            return false; /* buffer was used by others before encoding */                          \
+        struct zmk_rpc_custom_storage storage = zmk_rpc_custom_storage_##_id();                    \
+        if (!storage.data || (uintptr_t) * arg != *storage.generation) {                           \
+            return false;                                                                          \
         }                                                                                          \
         return zmk_rpc_custom_subsystem_encode_response_payload(                                   \
-            stream, payload_field, response_type##_fields,                                         \
-            &zmk_rpc_custom_subsystem_response_buffer_##_subsystem_identifier);                    \
-        /* NOTE: buffer cannot be released here because encode can be called multiple times */     \
+            stream, payload_field, response_type##_fields, storage.data);                          \
     }                                                                                              \
-    static inline response_type                                                                    \
-        *zmk_rpc_custom_subsystem_response_buffer_allocate_##_subsystem_identifier(                \
-            pb_callback_t *encode_response) {                                                      \
-        zmk_rpc_custom_subsystem_response_buffer_##_subsystem_identifier =                         \
-            (response_type)response_type##_init_zero;                                              \
-        encode_response->funcs.encode =                                                            \
-            zmk_rpc_custom_subsystem_encode_response_##_subsystem_identifier;                      \
-        encode_response->arg =                                                                     \
-            ++zmk_rpc_custom_subsystem_response_buffer_seq_##_subsystem_identifier;                \
-        return &zmk_rpc_custom_subsystem_response_buffer_##_subsystem_identifier;                  \
+                                                                                                   \
+    static inline response_type *zmk_rpc_custom_subsystem_response_buffer_allocate_##_id(          \
+        pb_callback_t *encode_response) {                                                          \
+        struct zmk_rpc_custom_storage storage = zmk_rpc_custom_storage_##_id();                    \
+        if (!storage.data) {                                                                       \
+            return NULL;                                                                           \
+        }                                                                                          \
+        response_type *response = storage.data;                                                    \
+        *response = (response_type)response_type##_init_zero;                                      \
+        encode_response->funcs.encode = zmk_rpc_custom_subsystem_encode_response_##_id;            \
+        encode_response->arg = (void *)++*storage.generation;                                      \
+        return response;                                                                           \
     }
 
 /**
@@ -136,7 +156,9 @@ bool zmk_rpc_custom_subsystem_encode_response_payload(pb_ostream_t *stream,
  * @param _subsystem_identifier Unique identifier string for the custom subsystem.
  * @param encode_response Pointer to pb_callback_t to be set for encoding response.
  *                        custom_subsystem_handler#encode_response should be passed here.
- * @return Pointer to allocated response buffer of appropriate type.
+ * @return Pointer to the response, or NULL if shared storage is requested from an
+ * ISR or outside the Studio RPC thread. This misuse also triggers a debug assertion.
+ * Check the result before writing the response and return false on failure.
  * @note ZMK_RPC_CUSTOM_SUBSYSTEM_RESPONSE_BUFFER(_subsystem_identifier, response_type) is required
  * before using this macro.
  */

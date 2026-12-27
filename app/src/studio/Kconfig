@@ -126,6 +126,18 @@ config ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_IDENTIFIER_MAX_LEN
     int "Custom Subsystem Identifier Max Length"
     default 32
 
+config ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_SHARED_RESPONSE_SIZE
+    int "Shared RAM for custom RPC responses in bytes"
+    default 0
+    range 0 65535
+    help
+      Custom calls run serially on the Studio RPC thread through the final
+      encode pass. Reuse one buffer for response structs that fit. Larger
+      responses keep their dedicated storage. Notifications are independent.
+      Set this to the largest struct size you want to share, for example 768.
+      Use the in-memory size, including padding, not the protobuf wire size.
+      Zero keeps one buffer per subsystem.
+
 config ZMK_STUDIO_RPC_CUSTOM_SUBSYSTEM_REQUEST_PAYLOAD_MAX_BYTES
     int "Custom Subsystem Request Payload Max Bytes"
     default ZMK_STUDIO_RPC_RX_BUF_SIZE

@@ -17,3 +17,11 @@ target_sources(app PRIVATE keymap_subsystem.c)
 target_sources(app PRIVATE custom_subsystem.c)
 target_sources_ifdef(CONFIG_ZMK_STUDIO_TRANSPORT_UART app PRIVATE uart_rpc_transport.c)
 target_sources_ifdef(CONFIG_ZMK_STUDIO_TRANSPORT_BLE app PRIVATE gatt_rpc_transport.c)
+if(ZMK_TEST_CUSTOM_RESPONSES)
+  set(test_dir ${CMAKE_CURRENT_SOURCE_DIR}/../../tests/studio/custom-response)
+  target_sources(app PRIVATE ${test_dir}/test.c)
+  add_custom_target(check_custom_response_storage ALL
+    COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DELF=${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME}
+            -P ${test_dir}/check-storage.cmake
+    DEPENDS ${ZEPHYR_BINARY_DIR}/${KERNEL_ELF_NAME})
+endif()
